@@ -10,6 +10,8 @@ set -euo pipefail
 #   - 交互式按需勾选启用协议：ANet / WOSP HTTPRelay 落地 / AnyTLS v2 / Hysteria2
 #   - 可选配置出站分流与 Cloudflare WARP（off 直连 / native 纯用户态内置 WARP / socks5 本机代理）
 #     支持 split（推荐默认：仅 Google/AI/YouTube/Cloud 走 WARP）与 global（全局）策略及 QUIC 阻断
+#   - 自动测速优选最快直连公共 DNS（8.8.8.8 / 1.1.1.1 / 9.9.9.9）作为 upstream_dns 与跨服务商 fallback_dns
+#   - 自动开启并持久化 TCP BBR + fq 拥塞控制加速（兼容 systemd 与 Alpine OpenRC，受限环境自动跳过）
 #   - 启动前自动调用 amy4-server check-config 校验配置，支持 systemd 与 OpenRC (Alpine)
 #
 # 用法：
@@ -27,10 +29,19 @@ CONFIG_FILE="${CONFIG_DIR}/amy4-server.json"
 WARP_CRED_FILE="${CONFIG_DIR}/warp.json"
 SERVICE_FILE="/etc/systemd/system/amy4-server.service"
 OPENRC_FILE="/etc/init.d/amy4-server"
+OPENRC_INIT_DIR="${OPENRC_INIT_DIR:-/etc/init.d}"
+BBR_MODULES_FILE="${BBR_MODULES_FILE:-/etc/modules-load.d/amy4-bbr.conf}"
+BBR_SYSCTL_FILE="${BBR_SYSCTL_FILE:-/etc/sysctl.d/99-amy4-bbr.conf}"
+PROC_SYS_NET="${PROC_SYS_NET:-/proc/sys/net}"
+SYSCTL_MAIN_CONF="${SYSCTL_MAIN_CONF:-/etc/sysctl.conf}"
+SYSCTL_D_DIR="${SYSCTL_D_DIR:-/etc/sysctl.d}"
 
 DEFAULT_GITHUB_REPO="yqt5420/amy4-releases"
 DEFAULT_CF_WARP_ENDPOINT="162.159.192.1:2408"
 DEFAULT_CF_WARP_PUBKEY="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+DEFAULT_UPSTREAM_DNS="1.1.1.1:53"
+DEFAULT_FALLBACK_DNS="8.8.8.8:53"
+DNS_PROBE_CANDIDATES="${DNS_PROBE_CANDIDATES:-8.8.8.8 1.1.1.1 9.9.9.9}"
 
 GITHUB_REPO="${AMY4_REPO:-}"
 GITHUB_REPO_SET=0
@@ -46,6 +57,12 @@ KEY_PATH=""
 NON_INTERACTIVE=0
 UPDATE_ONLY=0
 PROTO_LIST=""
+SKIP_BBR=0
+SKIP_DNS_PROBE=0
+UPSTREAM_DNS=""
+FALLBACK_DNS=""
+UPSTREAM_DNS_SET=0
+FALLBACK_DNS_SET=0
 
 # Outbound / WARP options (default off for 100% backward compatibility)
 WARP_TYPE="off"           # off | native | socks5
@@ -93,6 +110,10 @@ usage() {
   --cert <path>            已有 TLS 证书 PEM 路径
   --key <path>             已有 TLS 私钥 PEM 路径
   --protocols <list>       非交互模式下启用的协议，逗号分隔：anet,wosp,anytls,hy2
+  --upstream-dns <addr>    手动指定直连主上游 DNS（如 8.8.8.8:53，不传则安装前自动测速优选最快）
+  --fallback-dns <addr>    手动指定直连备用 DNS（如 9.9.9.9:53，不传则自动选次快跨服务商 DNS）
+  --skip-dns-probe         跳过公共 DNS 测速，直接使用默认或已指定的 DNS
+  --skip-bbr               跳过自动开启并持久化 TCP BBR + fq 拥塞控制加速
   --non-interactive        静默使用默认参数，不弹出交互提示
 
 Cloudflare WARP 与出站分流选项:
@@ -125,6 +146,10 @@ parse_args() {
       --cert) CERT_PATH="$2"; shift 2 ;;
       --key) KEY_PATH="$2"; shift 2 ;;
       --protocols) PROTO_LIST="$2"; shift 2 ;;
+      --upstream-dns) UPSTREAM_DNS="$2"; UPSTREAM_DNS_SET=1; shift 2 ;;
+      --fallback-dns) FALLBACK_DNS="$2"; FALLBACK_DNS_SET=1; shift 2 ;;
+      --skip-dns-probe) SKIP_DNS_PROBE=1; shift ;;
+      --skip-bbr) SKIP_BBR=1; shift ;;
       --warp) WARP_TYPE="$2"; WARP_TYPE_SET=1; shift 2 ;;
       --warp-mode) WARP_MODE="$2"; shift 2 ;;
       --warp-socks) WARP_SOCKS_ADDR="$2"; shift 2 ;;
@@ -1346,6 +1371,501 @@ validate_and_commit_config() {
   return 0
 }
 
+read_proc_sysctl_val() {
+  local path="$1"
+  [[ -r "${path}" ]] || return 1
+  tr -d ' \t\r\n' < "${path}" 2>/dev/null || true
+}
+
+apply_live_sysctl() {
+  local key="$1"
+  local val="$2"
+  local proc_path="$3"
+  if [[ "${PROC_SYS_NET}" == "/proc/sys/net" ]] && command -v sysctl >/dev/null 2>&1; then
+    sysctl -w "${key}=${val}" >/dev/null 2>&1
+    return $?
+  fi
+  [[ -w "${proc_path}" ]] || return 1
+  printf '%s\n' "${val}" > "${proc_path}" 2>/dev/null
+}
+
+is_bbr_persisted_in_sysctl_files() {
+  local f
+  for f in "${SYSCTL_MAIN_CONF}" "${SYSCTL_D_DIR}"/*.conf; do
+    [[ -r "${f}" ]] || continue
+    if grep -qE '^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=[[:space:]]*bbr([[:space:]]*(#.*)?)$' "${f}" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_bbr_boot_services() {
+  if has_systemd; then
+    # systemd-modules-load.service and systemd-sysctl.service automatically load
+    # /etc/modules-load.d/*.conf and /etc/sysctl.d/*.conf at boot.
+    return 0
+  elif has_openrc && command -v rc-update >/dev/null 2>&1; then
+    if [[ -f "${BBR_MODULES_FILE}" && -e "${OPENRC_INIT_DIR}/modules" ]]; then
+      rc-update add modules boot >/dev/null 2>&1 || true
+    fi
+    if [[ -e "${OPENRC_INIT_DIR}/sysctl" ]]; then
+      rc-update add sysctl boot >/dev/null 2>&1 || true
+    fi
+  fi
+  return 0
+}
+
+configure_tcp_bbr() {
+  if [[ ${SKIP_BBR:-0} -eq 1 ]]; then
+    log_info "已指定 --skip-bbr，跳过 TCP BBR + fq 拥塞控制加速配置。"
+    return 0
+  fi
+
+  local cc_file="${PROC_SYS_NET}/ipv4/tcp_congestion_control"
+  local avail_file="${PROC_SYS_NET}/ipv4/tcp_available_congestion_control"
+  local qdisc_file="${PROC_SYS_NET}/core/default_qdisc"
+  local ssai_file="${PROC_SYS_NET}/ipv4/tcp_slow_start_after_idle"
+
+  if [[ ! -r "${cc_file}" ]]; then
+    log_warn "未检测到 ${cc_file}（可能为受限容器环境），已跳过 TCP BBR + fq 加速配置。"
+    return 0
+  fi
+
+  local cur_cc cur_qdisc cur_ssai avail_cc
+  cur_cc="$(read_proc_sysctl_val "${cc_file}" || true)"
+  cur_qdisc="$(read_proc_sysctl_val "${qdisc_file}" || true)"
+  cur_ssai="$(read_proc_sysctl_val "${ssai_file}" || true)"
+  avail_cc="$(cat "${avail_file}" 2>/dev/null || true)"
+
+  local has_qdisc=0 has_ssai=0
+  [[ -r "${qdisc_file}" ]] && has_qdisc=1
+  [[ -r "${ssai_file}" ]] && has_ssai=1
+
+  local mod_bbr_ok=0 mod_fq_ok=0
+  if command -v modprobe >/dev/null 2>&1; then
+    if modprobe tcp_bbr >/dev/null 2>&1; then
+      mod_bbr_ok=1
+    fi
+    if modprobe sch_fq >/dev/null 2>&1; then
+      mod_fq_ok=1
+    fi
+    avail_cc="$(cat "${avail_file}" 2>/dev/null || true)"
+  fi
+
+  if [[ "${cur_cc}" != "bbr" && " ${avail_cc} " != *" bbr "* ]]; then
+    log_warn "当前内核不支持 TCP BBR（未检测到 tcp_bbr 模块，可用算法: ${avail_cc:-unknown}），已跳过加速配置。"
+    return 0
+  fi
+
+  local qdisc_ready=0 ssai_ready=0
+  [[ ${has_qdisc} -eq 0 || "${cur_qdisc}" == "fq" ]] && qdisc_ready=1
+  [[ ${has_ssai} -eq 0 || "${cur_ssai}" == "0" ]] && ssai_ready=1
+
+  local already_persisted=0
+  if is_bbr_persisted_in_sysctl_files; then
+    already_persisted=1
+  fi
+
+  # Idempotent: preserve existing setup when all target sysctls are already active and persisted.
+  if [[ "${cur_cc}" == "bbr" && ${qdisc_ready} -eq 1 && ${ssai_ready} -eq 1 && ${already_persisted} -eq 1 ]]; then
+    if [[ -f "${BBR_SYSCTL_FILE}" ]]; then
+      ensure_bbr_boot_services
+      log_info "TCP BBR + fq 加速已生效并持久化 (cc=${cur_cc}, qdisc=${cur_qdisc:-n/a}, slow_start_after_idle=${cur_ssai:-n/a})。"
+    else
+      log_info "检测到系统已开启并持久化 TCP BBR + fq 加速 (cc=${cur_cc}, qdisc=${cur_qdisc:-n/a}, slow_start_after_idle=${cur_ssai:-n/a})，保留现有系统配置。"
+    fi
+    return 0
+  fi
+
+  # Probe live sysctl writability BEFORE writing persistent drop-in files so read-only
+  # containers never leave orphaned /etc/sysctl.d/ files behind.
+  local any_live_change=0
+  if [[ ${has_qdisc} -eq 1 && "${cur_qdisc}" != "fq" ]]; then
+    if apply_live_sysctl "net.core.default_qdisc" "fq" "${qdisc_file}"; then
+      any_live_change=1
+    fi
+  fi
+  if [[ "${cur_cc}" != "bbr" ]]; then
+    if ! apply_live_sysctl "net.ipv4.tcp_congestion_control" "bbr" "${cc_file}"; then
+      log_warn "无法写入 TCP BBR 内核参数（可能为只读 /proc/sys 或受限容器），已跳过加速配置。"
+      return 0
+    fi
+    any_live_change=1
+  fi
+  if [[ ${has_ssai} -eq 1 && "${cur_ssai}" != "0" ]]; then
+    if apply_live_sysctl "net.ipv4.tcp_slow_start_after_idle" "0" "${ssai_file}"; then
+      any_live_change=1
+    fi
+  fi
+
+  local after_cc after_qdisc after_ssai
+  after_cc="$(read_proc_sysctl_val "${cc_file}" || true)"
+  after_qdisc="$(read_proc_sysctl_val "${qdisc_file}" || true)"
+  after_ssai="$(read_proc_sysctl_val "${ssai_file}" || true)"
+
+  if [[ "${after_cc}" != "bbr" ]]; then
+    log_warn "TCP BBR 启用未生效（当前算法: ${after_cc:-unknown}，可能受容器限制），已跳过持久化。"
+    return 0
+  fi
+
+  # If BBR was already active and persisted elsewhere, and none of the missing supplementary
+  # parameters could be applied (e.g. read-only /proc/sys), avoid writing redundant drop-ins.
+  if [[ "${cur_cc}" == "bbr" && ${already_persisted} -eq 1 && ${any_live_change} -eq 0 ]]; then
+    log_warn "系统已启用 TCP BBR，但补齐 fq / slow_start_after_idle 写入受限，已保留现有系统配置。"
+    return 0
+  fi
+
+  if [[ ${mod_bbr_ok} -eq 1 || ( ${mod_fq_ok} -eq 1 && "${after_qdisc}" == "fq" ) ]]; then
+    local mod_dir
+    mod_dir="$(dirname "${BBR_MODULES_FILE}")"
+    if mkdir -p "${mod_dir}" 2>/dev/null; then
+      if {
+        echo "# Managed by amy4-server installer: TCP BBR + fq acceleration"
+        if [[ ${mod_bbr_ok} -eq 1 ]]; then
+          echo "tcp_bbr"
+        fi
+        if [[ ${mod_fq_ok} -eq 1 && "${after_qdisc}" == "fq" ]]; then
+          echo "sch_fq"
+        fi
+      } > "${BBR_MODULES_FILE}" 2>/dev/null; then
+        chmod 0644 "${BBR_MODULES_FILE}" 2>/dev/null || true
+      else
+        log_warn "写入 ${BBR_MODULES_FILE} 失败，重启后模块加载请手动核查。"
+      fi
+    fi
+  fi
+
+  local sysctl_dir
+  sysctl_dir="$(dirname "${BBR_SYSCTL_FILE}")"
+  if mkdir -p "${sysctl_dir}" 2>/dev/null; then
+    if {
+      echo "# Managed by amy4-server installer: TCP BBR + fq acceleration"
+      if [[ "${after_qdisc}" == "fq" ]]; then
+        echo "net.core.default_qdisc = fq"
+      fi
+      echo "net.ipv4.tcp_congestion_control = bbr"
+      if [[ "${after_ssai}" == "0" ]]; then
+        echo "net.ipv4.tcp_slow_start_after_idle = 0"
+      fi
+    } > "${BBR_SYSCTL_FILE}" 2>/dev/null; then
+      chmod 0644 "${BBR_SYSCTL_FILE}" 2>/dev/null || true
+    else
+      log_warn "写入 ${BBR_SYSCTL_FILE} 失败，BBR 仅当前运行态生效。"
+      return 0
+    fi
+  else
+    log_warn "无法创建 ${sysctl_dir}，BBR 仅当前运行态生效。"
+    return 0
+  fi
+
+  if [[ "${PROC_SYS_NET}" == "/proc/sys/net" ]] && command -v sysctl >/dev/null 2>&1; then
+    sysctl -p "${BBR_SYSCTL_FILE}" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+  fi
+  ensure_bbr_boot_services
+
+  if [[ ${has_qdisc} -eq 1 && "${after_qdisc}" != "fq" ]]; then
+    log_warn "sch_fq 队列调度器不可用，保留默认 qdisc=${after_qdisc:-unknown}，已开启并持久化 TCP BBR (${BBR_SYSCTL_FILE})。"
+  else
+    log_info "TCP BBR + fq 拥塞控制加速已开启并持久化 (cc=${after_cc}, qdisc=${after_qdisc:-n/a}, slow_start_after_idle=${after_ssai:-n/a}, 文件: ${BBR_SYSCTL_FILE})。"
+  fi
+  return 0
+}
+
+normalize_dns_addr() {
+  local raw="$1"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  [[ -z "${raw}" ]] && return 0
+  if [[ "${raw}" == \[*\]* ]]; then
+    if [[ "${raw}" == *]:* ]]; then
+      printf '%s\n' "${raw}"
+    else
+      printf '%s:53\n' "${raw}"
+    fi
+  elif [[ "${raw}" == *:*:* ]]; then
+    printf '[%s]:53\n' "${raw}"
+  elif [[ "${raw}" == *:* ]]; then
+    printf '%s\n' "${raw}"
+  else
+    printf '%s:53\n' "${raw}"
+  fi
+}
+
+dns_host_of() {
+  local addr="$1"
+  if [[ "${addr}" == \[*\]* ]]; then
+    local inner="${addr#\[}"
+    printf '%s\n' "${inner%%\]*}"
+  elif [[ "${addr}" == *:*:* ]]; then
+    printf '%s\n' "${addr}"
+  else
+    printf '%s\n' "${addr%%:*}"
+  fi
+}
+
+dns_provider_of() {
+  local ip
+  ip="$(dns_host_of "$1")"
+  case "${ip}" in
+    8.8.8.8|8.8.4.4|2001:4860:4860::8888|2001:4860:4860::8844) echo "google" ;;
+    1.1.1.1|1.0.0.1|2606:4700:4700::1111|2606:4700:4700::1001) echo "cloudflare" ;;
+    9.9.9.9|149.112.112.112|2620:fe::fe|2620:fe::9) echo "quad9" ;;
+    *) echo "${ip}" ;;
+  esac
+}
+
+# Probes public DNS candidates concurrently and prints `<min_rtt_ms> <ip>` lines sorted ascending.
+# Prefers real UDP/53 DNS queries via python3 (or dig), falling back to ping for minimal Alpine/BusyBox.
+probe_public_dns_rtts() {
+  local candidates="${1:-${DNS_PROBE_CANDIDATES}}"
+  local c_arr=()
+  read -r -a c_arr <<< "${candidates}"
+  [[ ${#c_arr[@]} -eq 0 ]] && return 0
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${c_arr[@]}" 2>/dev/null <<'PY' || true
+import select, socket, struct, sys, time
+
+ips = [a.strip() for a in sys.argv[1:] if a.strip()]
+if not ips:
+    sys.exit(0)
+
+qname = b"\x07example\x03com\x00"
+
+def probe_round(target_ips, round_idx, timeout_sec):
+    socks = {}
+    pending = {}
+    results = {}
+    for idx, ip in enumerate(target_ips):
+        try:
+            fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            s = socket.socket(fam, socket.SOCK_DGRAM)
+            s.setblocking(False)
+            txid = (0x4100 + round_idx * 37 + idx * 13) & 0xFFFF
+            pkt = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
+            t0 = time.monotonic()
+            s.sendto(pkt, (ip, 53))
+            socks[s] = (ip, txid, t0)
+            pending[ip] = s
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + timeout_sec
+    try:
+        while pending:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            rlist, _, _ = select.select(list(pending.values()), [], [], rem)
+            if not rlist:
+                break
+            now = time.monotonic()
+            for s in rlist:
+                ip, txid, t0 = socks[s]
+                try:
+                    data, addr = s.recvfrom(512)
+                except OSError:
+                    continue
+                if len(data) < 12:
+                    continue
+                if addr[0] != ip:
+                    continue
+                rid = struct.unpack("!H", data[:2])[0]
+                is_resp = (data[2] & 0x80) != 0
+                rcode = data[3] & 0x0F
+                if rid == txid and is_resp and rcode == 0:
+                    results[ip] = (now - t0) * 1000.0
+                    pending.pop(ip, None)
+    finally:
+        for s in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+    return results
+
+best = {}
+r1 = probe_round(ips, 1, 0.9)
+for ip, ms in r1.items():
+    best[ip] = ms
+
+# Run a second quick round only for responsive resolvers to eliminate ARP/first-packet jitter
+if r1:
+    r2 = probe_round([ip for ip in ips if ip in r1], 2, 0.8)
+    for ip, ms in r2.items():
+        if ip not in best or ms < best[ip]:
+            best[ip] = ms
+
+order = {ip: i for i, ip in enumerate(ips)}
+for ip, ms in sorted(best.items(), key=lambda kv: (kv[1], order.get(kv[0], 999))):
+    print(f"{ms:.1f} {ip}")
+PY
+    return 0
+  fi
+
+  local tmp_dir
+  tmp_dir="$(mktemp -d)" || return 0
+  local pids=()
+  local idx=0
+  local ip
+
+  if command -v dig >/dev/null 2>&1; then
+    for ip in "${c_arr[@]}"; do
+      idx=$((idx + 1))
+      (
+        local out ms
+        out="$(dig +time=1 +tries=1 +noall +comments +stats "@${ip}" example.com A 2>/dev/null || true)"
+        if printf '%s\n' "${out}" | grep -q 'status: NOERROR'; then
+          ms="$(printf '%s\n' "${out}" | sed -nE 's/.*Query time:[[:space:]]*([0-9]+)[[:space:]]*msec.*/\1/p' | head -n1)"
+          if [[ -n "${ms}" ]]; then
+            printf '%s.0 %s\n' "${ms}" "${ip}" > "${tmp_dir}/${idx}.res"
+          fi
+        fi
+      ) &
+      pids+=("$!")
+    done
+  elif command -v ping >/dev/null 2>&1; then
+    for ip in "${c_arr[@]}"; do
+      idx=$((idx + 1))
+      (
+        local out ms
+        out="$(ping -c 2 -W 1 "${ip}" 2>/dev/null || true)"
+        ms="$(printf '%s\n' "${out}" | sed -nE 's/.*time=([0-9]+(\.[0-9]+)?)[[:space:]]*ms.*/\1/p' | awk 'BEGIN{m=-1} {if(m<0 || $1+0 < m) m=$1+0} END{if(m>=0) printf "%.1f\n", m}')"
+        if [[ -n "${ms}" ]]; then
+          printf '%s %s\n' "${ms}" "${ip}" > "${tmp_dir}/${idx}.res"
+        fi
+      ) &
+      pids+=("$!")
+    done
+  fi
+
+  local p
+  for p in "${pids[@]}"; do
+    wait "${p}" 2>/dev/null || true
+  done
+
+  local f
+  for f in "${tmp_dir}"/*.res; do
+    [[ -f "${f}" ]] && cat "${f}"
+  done | LC_ALL=C sort -k1,1n || true
+
+  rm -rf "${tmp_dir}" 2>/dev/null || true
+  return 0
+}
+
+pick_distinct_fallback_dns() {
+  local primary_addr="$1"
+  local primary_prov
+  primary_prov="$(dns_provider_of "${primary_addr}")"
+  local cand
+  for cand in ${DNS_PROBE_CANDIDATES} 8.8.8.8 1.1.1.1 9.9.9.9; do
+    if [[ "$(dns_provider_of "${cand}")" != "${primary_prov}" ]]; then
+      normalize_dns_addr "${cand}"
+      return 0
+    fi
+  done
+  printf '%s\n' "${DEFAULT_FALLBACK_DNS}"
+}
+
+select_dns_from_probe_output() {
+  local raw_lines="$1"
+  PROBED_UPSTREAM_DNS=""
+  PROBED_FALLBACK_DNS=""
+  PROBED_DNS_SUMMARY=""
+
+  local sorted_lines
+  sorted_lines="$(printf '%s\n' "${raw_lines}" | awk 'NF >= 2 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ { print $1, $2 }' | LC_ALL=C sort -k1,1n)"
+  [[ -z "${sorted_lines}" ]] && return 1
+
+  local primary_ip="" primary_prov="" fallback_ip="" summary=""
+  local rtt ip prov
+  while read -r rtt ip; do
+    [[ -z "${ip}" ]] && continue
+    [[ -n "${summary}" ]] && summary+=", "
+    summary+="${ip}=${rtt}ms"
+    prov="$(dns_provider_of "${ip}")"
+    if [[ -z "${primary_ip}" ]]; then
+      primary_ip="${ip}"
+      primary_prov="${prov}"
+    elif [[ -z "${fallback_ip}" && "${prov}" != "${primary_prov}" ]]; then
+      fallback_ip="${ip}"
+    fi
+  done <<< "${sorted_lines}"
+
+  [[ -z "${primary_ip}" ]] && return 1
+  PROBED_UPSTREAM_DNS="$(normalize_dns_addr "${primary_ip}")"
+  if [[ -n "${fallback_ip}" ]]; then
+    PROBED_FALLBACK_DNS="$(normalize_dns_addr "${fallback_ip}")"
+  else
+    PROBED_FALLBACK_DNS="$(pick_distinct_fallback_dns "${PROBED_UPSTREAM_DNS}")"
+  fi
+  PROBED_DNS_SUMMARY="${summary}"
+  return 0
+}
+
+configure_dns_settings() {
+  if [[ ${UPSTREAM_DNS_SET} -eq 1 ]]; then
+    UPSTREAM_DNS="$(normalize_dns_addr "${UPSTREAM_DNS}")"
+  fi
+  if [[ ${FALLBACK_DNS_SET} -eq 1 ]]; then
+    FALLBACK_DNS="$(normalize_dns_addr "${FALLBACK_DNS}")"
+  fi
+
+  if [[ ${UPSTREAM_DNS_SET} -eq 1 && ${FALLBACK_DNS_SET} -eq 1 ]]; then
+    log_info "使用指定直连 DNS: upstream_dns=${UPSTREAM_DNS}, fallback_dns=${FALLBACK_DNS}"
+    return 0
+  fi
+
+  if [[ ${EX_HAS_CFG:-0} -eq 1 && ${NON_INTERACTIVE:-0} -eq 0 && ${UPSTREAM_DNS_SET} -eq 0 && ${FALLBACK_DNS_SET} -eq 0 && -n "${EX_UPSTREAM_DNS:-}" ]]; then
+    local ex_fb="${EX_FALLBACK_DNS:-$(pick_distinct_fallback_dns "${EX_UPSTREAM_DNS}")}"
+    if prompt_yn "保留现有直连 DNS 配置 (主: ${EX_UPSTREAM_DNS} / 备: ${ex_fb})？（选 N 重新测速优选）" "y"; then
+      UPSTREAM_DNS="$(normalize_dns_addr "${EX_UPSTREAM_DNS}")"
+      FALLBACK_DNS="$(normalize_dns_addr "${ex_fb}")"
+      return 0
+    fi
+  fi
+
+  if [[ ${SKIP_DNS_PROBE:-0} -eq 1 ]]; then
+    [[ -z "${UPSTREAM_DNS}" ]] && UPSTREAM_DNS="$(normalize_dns_addr "${EX_UPSTREAM_DNS:-${DEFAULT_UPSTREAM_DNS}}")"
+    [[ -z "${FALLBACK_DNS}" ]] && FALLBACK_DNS="$(normalize_dns_addr "${EX_FALLBACK_DNS:-$(pick_distinct_fallback_dns "${UPSTREAM_DNS}")}")"
+    if [[ "$(dns_host_of "${FALLBACK_DNS}")" == "$(dns_host_of "${UPSTREAM_DNS}")" ]]; then
+      FALLBACK_DNS="$(pick_distinct_fallback_dns "${UPSTREAM_DNS}")"
+    fi
+    log_info "已跳过 DNS 测速，使用直连 DNS: upstream_dns=${UPSTREAM_DNS}, fallback_dns=${FALLBACK_DNS}"
+    return 0
+  fi
+
+  log_info "正在探测最快直连公共 DNS (${DNS_PROBE_CANDIDATES})..."
+  local probe_out=""
+  probe_out="$(probe_public_dns_rtts "${DNS_PROBE_CANDIDATES}" || true)"
+  if select_dns_from_probe_output "${probe_out}"; then
+    if [[ ${UPSTREAM_DNS_SET} -eq 0 ]]; then
+      UPSTREAM_DNS="${PROBED_UPSTREAM_DNS}"
+    fi
+    if [[ ${FALLBACK_DNS_SET} -eq 0 ]]; then
+      if [[ "$(dns_provider_of "${PROBED_UPSTREAM_DNS}")" != "$(dns_provider_of "${UPSTREAM_DNS}")" ]]; then
+        FALLBACK_DNS="${PROBED_UPSTREAM_DNS}"
+      elif [[ "$(dns_provider_of "${PROBED_FALLBACK_DNS}")" != "$(dns_provider_of "${UPSTREAM_DNS}")" ]]; then
+        FALLBACK_DNS="${PROBED_FALLBACK_DNS}"
+      else
+        FALLBACK_DNS="$(pick_distinct_fallback_dns "${UPSTREAM_DNS}")"
+      fi
+    fi
+    log_info "公共 DNS 测速结果: ${PROBED_DNS_SUMMARY} -> 已优选 upstream_dns=${UPSTREAM_DNS}, fallback_dns=${FALLBACK_DNS}"
+  else
+    [[ -z "${UPSTREAM_DNS}" ]] && UPSTREAM_DNS="${EX_UPSTREAM_DNS:-${DEFAULT_UPSTREAM_DNS}}"
+    [[ -z "${FALLBACK_DNS}" ]] && FALLBACK_DNS="${EX_FALLBACK_DNS:-$(pick_distinct_fallback_dns "${UPSTREAM_DNS}")}"
+    UPSTREAM_DNS="$(normalize_dns_addr "${UPSTREAM_DNS}")"
+    FALLBACK_DNS="$(normalize_dns_addr "${FALLBACK_DNS}")"
+    if [[ "$(dns_host_of "${FALLBACK_DNS}")" == "$(dns_host_of "${UPSTREAM_DNS}")" ]]; then
+      FALLBACK_DNS="$(pick_distinct_fallback_dns "${UPSTREAM_DNS}")"
+    fi
+    log_warn "公共 DNS 自动测速未收到应答，回退默认配置: upstream_dns=${UPSTREAM_DNS}, fallback_dns=${FALLBACK_DNS}"
+  fi
+  return 0
+}
+
 install_and_restart_service() {
   local svc_group="nobody"
   getent group nogroup >/dev/null 2>&1 && svc_group="nogroup"
@@ -1455,6 +1975,8 @@ load_existing_protocol_defaults() {
   EX_CERT_IS_SELF_SIGNED=1
   EX_HOST=""
   EX_REMARK="${REMARK}"
+  EX_UPSTREAM_DNS=""
+  EX_FALLBACK_DNS=""
   EX_ANET_ON="y"; EX_ANET_PORT="8443"; EX_ANET_KEY=""; EX_ANET_SNI="dm.toutiao.com"; EX_ANET_MUX="y"
   EX_WOSP_ON="y"; EX_WOSP_PORT="809"; EX_WOSP_KEY=""; EX_WOSP_HTTPS="n"; EX_WOSP_HDR="n"
   EX_ANYTLS_ON="y"; EX_ANYTLS_PORT="443"; EX_ANYTLS_PW=""; EX_ANYTLS_FB=""
@@ -1486,6 +2008,8 @@ def port_of(listen, fallback):
 q("EX_HAS_CFG", "1")
 q("EX_HOST", cfg.get("public_host") or "")
 q("EX_REMARK", cfg.get("remark") or "Amy4")
+q("EX_UPSTREAM_DNS", cfg.get("upstream_dns") or "")
+q("EX_FALLBACK_DNS", cfg.get("fallback_dns") or "")
 
 anet = cfg.get("anet")
 q("EX_ANET_ON", "y" if isinstance(anet, dict) else "n")
@@ -1727,6 +2251,8 @@ EOF
     routing_fragment="$(render_outbounds_and_route_fragment)"
   fi
 
+  configure_dns_settings
+
   local tmp_cfg="${CONFIG_FILE}.tmp.$$"
   cat > "${tmp_cfg}" <<EOF
 {
@@ -1734,8 +2260,8 @@ EOF
   "remark": "$(json_escape "${REMARK}")",
   "cert_path": "$(json_escape "${CERT_PATH}")",
   "key_path": "$(json_escape "${KEY_PATH}")",
-  "upstream_dns": "1.1.1.1:53",
-  "fallback_dns": "8.8.8.8:53",
+  "upstream_dns": "$(json_escape "${UPSTREAM_DNS}")",
+  "fallback_dns": "$(json_escape "${FALLBACK_DNS}")",
   "anet": ${anet_json},
   "wosp": ${wosp_json},
   "anytls": ${anytls_json},
@@ -1744,6 +2270,7 @@ EOF
 EOF
 
   validate_and_commit_config "${tmp_cfg}" || exit 1
+  configure_tcp_bbr
   install_and_restart_service
 
   echo ""
@@ -1798,7 +2325,7 @@ main() {
     return
   fi
 
-  if [[ ${NON_INTERACTIVE} -eq 0 && ${WARP_TYPE_SET} -eq 0 && ${GITHUB_REPO_SET} -eq 0 && -x "${INSTALL_BIN}" && -f "${CONFIG_FILE}" && -z "${DOWNLOAD_URL}${LOCAL_BINARY}${PROTO_LIST}" ]]; then
+  if [[ ${NON_INTERACTIVE} -eq 0 && ${WARP_TYPE_SET} -eq 0 && ${GITHUB_REPO_SET} -eq 0 && ${UPSTREAM_DNS_SET} -eq 0 && ${FALLBACK_DNS_SET} -eq 0 && -x "${INSTALL_BIN}" && -f "${CONFIG_FILE}" && -z "${DOWNLOAD_URL}${LOCAL_BINARY}${PROTO_LIST}" ]]; then
     echo -e "${CYAN}=== Amy4 落地服务端管理菜单 (架构: linux/${arch}) ===${NC}"
     echo "  1) 重新配置协议 / 端口 / 密钥"
     echo "  2) 配置 / 切换 Cloudflare WARP 出站与分流"
